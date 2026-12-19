@@ -10,6 +10,9 @@ export const CACHE_TTL_MS = 60 * 60 * 1000;
  */
 export const PAST_MONTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** Far above the handful of budgets an account holds. */
+export const MAX_CACHED_BUDGETS = 50;
+
 export interface CacheTtlOptions {
   ttlMs?: number;
   pastMonthTtlMs?: number;
@@ -142,6 +145,12 @@ export class CacheManager {
       settings: undefined,
     };
 
+    // A caller can name any budget id, so without a bound a long-lived server
+    // would keep an entry for every wrong one it was ever asked for.
+    if (this.budgetCaches.size >= MAX_CACHED_BUDGETS) {
+      const [oldestBudgetId] = this.budgetCaches.keys();
+      this.budgetCaches.delete(oldestBudgetId);
+    }
     this.budgetCaches.set(budgetId, cache);
     return cache;
   }

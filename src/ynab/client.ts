@@ -46,6 +46,9 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  */
 const TIMEOUT_BACKSTOP_GRACE_MS = 5_000;
 
+/** Budget ids are 36-character UUIDs; this leaves room without allowing abuse. */
+const MAX_BUDGET_ID_LENGTH = 100;
+
 /** Maximum number of retries for transient failures on read operations. */
 const DEFAULT_MAX_RETRIES = 2;
 
@@ -190,6 +193,34 @@ const DEFAULT_CATEGORIES_OPTIONS: Required<
   includeHidden: false,
 };
 
+/** Supplies a live access token before every request. */
+export interface AccessTokenProvider {
+  getAccessToken(): Promise<string>;
+  /** Called when YNAB rejected this token, so the next call gets another. */
+  discardAccessToken(rejected: string): void;
+}
+
+/** A fixed token, or something that supplies live ones. */
+export type AccessTokenSource = string | AccessTokenProvider;
+
+/**
+ * The last check before a request leaves in read-only mode. It looks at the
+ * request rather than the operation, so a write path that forgot its own
+ * read-only check, or one added later, still cannot send anything.
+ */
+function assertReadRequest(
+  input: string | URL | Request,
+  init?: RequestInit,
+): void {
+  const method =
+    init?.method ?? (input instanceof Request ? input.method : "GET");
+  if (method.toUpperCase() !== "GET") {
+    throw new Error(
+      `Refused to send a '${method}' request to YNAB: this server is in read-only mode.`,
+    );
+  }
+}
+
 /**
  * ynab.API subclass whose Configuration routes requests through a custom
  * fetch. This is the only clean hook the SDK offers for reading response
@@ -204,12 +235,15 @@ const DEFAULT_CATEGORIES_OPTIONS: Required<
  */
 class RateLimitTrackingApi extends ynab.API {
   constructor(
-    accessToken: string,
+    accessToken: AccessTokenSource,
     endpointUrl: string | undefined,
     rateLimiter: RateLimiter,
     timeoutMs: number,
+    readOnly: boolean,
   ) {
-    super(accessToken, endpointUrl);
+    // The base class only takes a string and only uses it to build the
+    // configuration replaced below.
+    super("", endpointUrl);
 
     // Abort the underlying HTTP request when it exceeds the time budget.
     // Racing a timer against the SDK promise is not enough on its own: an
@@ -249,11 +283,41 @@ class RateLimitTrackingApi extends ynab.API {
       }
     };
 
+    const tokenProvider =
+      typeof accessToken === "string" ? undefined : accessToken;
+    const fixedToken =
+      typeof accessToken === "string" ? accessToken : undefined;
+
+    // A token can die before its expiry: access revoked, then granted again.
+    // YNAB did nothing with a request it answered 401, so repeating is safe.
+    const fetchWithFreshToken = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      rateLimiter.trackCall();
+      const response = await fetchWithAbortableTimeout(input, init);
+      if (response.status !== 401 || !tokenProvider) return response;
+
+      const headers = new Headers(init?.headers);
+      tokenProvider.discardAccessToken(
+        (headers.get("Authorization") ?? "").replace(/^Bearer /, ""),
+      );
+      headers.set(
+        "Authorization",
+        `Bearer ${await tokenProvider.getAccessToken()}`,
+      );
+      rateLimiter.trackCall();
+      return fetchWithAbortableTimeout(input, { ...init, headers });
+    };
+
     this._configuration = new ynab.Configuration({
-      accessToken,
+      accessToken: tokenProvider
+        ? () => tokenProvider.getAccessToken()
+        : fixedToken,
       basePath: endpointUrl ?? ynab.BASE_PATH,
       fetchApi: async (input: string | URL | Request, init?: RequestInit) => {
-        const response = await fetchWithAbortableTimeout(input, init);
+        if (readOnly) assertReadRequest(input, init);
+        const response = await fetchWithFreshToken(input, init);
         const header = response.headers.get("X-Rate-Limit");
         if (header) {
           const used = Number(header.split("/")[0]);
@@ -301,7 +365,7 @@ export class YnabClient {
   private readonly maxRetries: number;
 
   constructor(
-    accessToken: string,
+    accessToken: AccessTokenSource,
     endpointUrl?: string,
     options?: {
       readOnly?: boolean;
@@ -317,28 +381,25 @@ export class YnabClient {
       ttlMs: options?.cacheTtlMs,
       pastMonthTtlMs: options?.pastMonthCacheTtlMs,
     });
+    this.readOnly = options?.readOnly ?? false;
     const rateLimiter = new RateLimiter();
-    this.api = this.withRateLimitAndResilience(
+    this.api = this.withResilience(
       new RateLimitTrackingApi(
         accessToken,
         endpointUrl,
         rateLimiter,
         this.timeoutMs,
+        this.readOnly,
       ),
-      rateLimiter,
     );
-    this.readOnly = options?.readOnly ?? false;
   }
 
   /**
    * Wraps the ynab API so that every SDK method call on known sub-APIs
-   * automatically passes through the rate limiter, applies a timeout,
+   * automatically applies a timeout,
    * and retries transient failures for read-only (get/list) methods.
    */
-  private withRateLimitAndResilience(
-    api: ynab.API,
-    rateLimiter: RateLimiter,
-  ): ynab.API {
+  private withResilience(api: ynab.API): ynab.API {
     const { timeoutMs, maxRetries } = this;
     return new Proxy(api, {
       get(target, prop, receiver) {
@@ -360,7 +421,6 @@ export class YnabClient {
 
             return (...args: unknown[]) => {
               const invoke = (): unknown => {
-                rateLimiter.trackCall();
                 const result = (method as (...a: unknown[]) => unknown).apply(
                   subTarget,
                   args,
@@ -416,12 +476,19 @@ export class YnabClient {
   }
 
   async resolveRealBudgetId(budgetId?: string): Promise<string> {
-    const resolved = this.resolveBudgetId(budgetId);
-    if (resolved !== "last-used") {
-      return resolved;
+    if (budgetId !== undefined && budgetId !== "last-used") {
+      if (budgetId.length > MAX_BUDGET_ID_LENGTH) {
+        throw new Error(
+          `That budget_id is ${budgetId.length} characters long; a YNAB budget id is a 36-character UUID.`,
+        );
+      }
+      return budgetId;
     }
 
-    if (this.resolvedLastUsedId) {
+    // Pinned for the life of the process when writes are possible, so a write
+    // and its undo cannot land in different budgets. A read-only server may
+    // run for weeks, so it follows the (cached) budget list instead.
+    if (this.resolvedLastUsedId && !this.readOnly) {
       return this.resolvedLastUsedId;
     }
 
