@@ -1,5 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
+
+import type { AccessTokenProvider } from "./client.js";
 
 /**
  * The only scope this server ever asks for. YNAB rejects every write made
@@ -11,6 +13,9 @@ export const DEFAULT_OAUTH_URL = "https://app.ynab.com/oauth";
 
 /** Refresh this long before expiry, so a token never lapses mid-request. */
 const EXPIRY_MARGIN_MS = 5 * 60 * 1000;
+
+/** What an HTTP header can carry. Anything else in a token is refused. */
+const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
 
 const TOKEN_REQUEST_TIMEOUT_MS = 30_000;
 
@@ -134,6 +139,14 @@ async function requestTokens(
     );
   }
 
+  // fetch quotes a header value it rejects in its error, and errors reach
+  // callers, so a token that cannot be a header must never get that far.
+  if (!HEADER_SAFE_TOKEN.test(body.access_token)) {
+    throw new Error(
+      `YNAB's '${grant.grant_type}' token response holds a malformed access token.`,
+    );
+  }
+
   // YNAB's documentation does not promise a scope field, so its absence proves
   // nothing and is let through; a wider scope is refused.
   if (body.scope !== undefined && body.scope !== READ_ONLY_SCOPE) {
@@ -173,7 +186,7 @@ export class RefreshTokenFile {
   }
 
   async write(refreshToken: string): Promise<void> {
-    const temporaryPath = `${this.filePath}.tmp`;
+    const temporaryPath = `${this.filePath}.${randomUUID()}.tmp`;
     await writeFile(temporaryPath, `${refreshToken}\n`, {
       mode: OWNER_ONLY_FILE_MODE,
     });
@@ -187,7 +200,7 @@ export class RefreshTokenFile {
  * a new sign-in is picked up, and a rotated one is saved before the access
  * token that came with it is used, because using that may retire the old one.
  */
-export class OAuthTokenProvider {
+export class OAuthTokenProvider implements AccessTokenProvider {
   private current: { accessToken: string; expiresAt: number } | undefined;
 
   private inFlightRefresh: Promise<string> | undefined;
@@ -197,7 +210,7 @@ export class OAuthTokenProvider {
     private readonly refreshTokenFile: RefreshTokenFile,
   ) {}
 
-  readonly getAccessToken = async (): Promise<string> => {
+  async getAccessToken(): Promise<string> {
     if (this.current && Date.now() < this.current.expiresAt) {
       return this.current.accessToken;
     }
@@ -207,17 +220,31 @@ export class OAuthTokenProvider {
       this.inFlightRefresh = undefined;
     });
     return this.inFlightRefresh;
-  };
+  }
+
+  discardAccessToken(rejected: string): void {
+    // Only if it is still the current one: another request may have replaced it.
+    if (this.current?.accessToken === rejected) {
+      this.current = undefined;
+    }
+  }
 
   private async refresh(): Promise<string> {
     const storedRefreshToken = await this.refreshTokenFile.read();
     const tokens = await refreshTokens(this.client, storedRefreshToken);
-    if (tokens.refreshToken !== storedRefreshToken) {
+    // A file that changed meanwhile holds a newer sign-in, which must win.
+    if (
+      tokens.refreshToken !== storedRefreshToken &&
+      (await this.refreshTokenFile.read()) === storedRefreshToken
+    ) {
       await this.refreshTokenFile.write(tokens.refreshToken);
     }
     this.current = {
       accessToken: tokens.accessToken,
-      expiresAt: Date.now() + tokens.expiresInMs - EXPIRY_MARGIN_MS,
+      expiresAt:
+        Date.now() +
+        tokens.expiresInMs -
+        Math.min(EXPIRY_MARGIN_MS, tokens.expiresInMs / 2),
     };
     return tokens.accessToken;
   }

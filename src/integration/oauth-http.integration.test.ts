@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -44,6 +45,7 @@ class FakeTokenEndpoint {
   expiresInSeconds = 7200;
   extraFields: Record<string, unknown> = {};
   omitRefreshToken = false;
+  beforeResponse: () => Promise<void> = async () => {};
   private issued = 0;
   private server!: Server;
 
@@ -62,6 +64,7 @@ class FakeTokenEndpoint {
         res.end(JSON.stringify({ error: "invalid_grant" }));
         return;
       }
+      await this.beforeResponse();
       this.issued += 1;
       if (!this.omitRefreshToken) {
         this.validRefreshToken = `refresh-${this.issued}`;
@@ -172,6 +175,33 @@ describe("OAuthTokenProvider", () => {
     expect(await provider.getAccessToken()).toBe("access-1");
   });
 
+  it("does not refresh on every call when tokens are short-lived", async () => {
+    await writeFile(tokenFilePath, "refresh-0");
+    endpoint.expiresInSeconds = 60;
+    const provider = new OAuthTokenProvider(endpoint.client, tokenFile);
+    await provider.getAccessToken();
+    await provider.getAccessToken();
+    expect(endpoint.requests).toHaveLength(1);
+  });
+
+  it("never echoes a token that cannot be a header", async () => {
+    await writeFile(tokenFilePath, "refresh-0");
+    endpoint.extraFields = { access_token: "SECRET\nx" };
+    const refusal = await new OAuthTokenProvider(endpoint.client, tokenFile)
+      .getAccessToken()
+      .catch(String);
+    expect(refusal).toMatch(/malformed access token/);
+    expect(refusal).not.toMatch(/SECRET/);
+  });
+
+  it("leaves a sign-in that arrived during a refresh in place", async () => {
+    await writeFile(tokenFilePath, "refresh-0");
+    const provider = new OAuthTokenProvider(endpoint.client, tokenFile);
+    endpoint.beforeResponse = () => writeFile(tokenFilePath, "newer-sign-in");
+    await provider.getAccessToken();
+    expect(await tokenFile.read()).toBe("newer-sign-in");
+  });
+
   it("refuses a token whose stated scope is wider than read-only", async () => {
     await writeFile(tokenFilePath, "refresh-0");
     endpoint.extraFields = { scope: "public" };
@@ -182,6 +212,8 @@ describe("OAuthTokenProvider", () => {
 });
 
 describe("login", () => {
+  let challenge: string | null;
+
   const runLogin = async (): Promise<string[]> => {
     const printed: string[] = [];
     await login({
@@ -195,6 +227,7 @@ describe("login", () => {
         const params = new URL(url ?? "").searchParams;
         expect(params.get("scope")).toBe("read-only");
         expect(params.get("code_challenge_method")).toBe("S256");
+        challenge = params.get("code_challenge");
         return `${REDIRECT_URI}?code=the-code&state=${params.get("state")}\n`;
       },
     });
@@ -203,14 +236,26 @@ describe("login", () => {
 
   it("stores the refreshed token once YNAB refuses a write for scope", async () => {
     ynab.injectFault({ method: "POST", status: 403, body: SCOPE_REFUSAL });
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
 
     const printed = await runLogin();
+
+    const probe = fetchSpy.mock.calls.find(([url]) =>
+      String(url).startsWith(ynab.url),
+    );
+    fetchSpy.mockRestore();
+    expect(new Headers(probe?.[1]?.headers).get("Authorization")).toBe(
+      "Bearer access-2",
+    );
 
     expect(endpoint.requests.map((r) => r.get("grant_type"))).toEqual([
       "authorization_code",
       "refresh_token",
     ]);
-    expect(endpoint.requests[0].get("code_verifier")).toBeTruthy();
+    const verifier = endpoint.requests[0].get("code_verifier") ?? "";
+    expect(createHash("sha256").update(verifier).digest("base64url")).toBe(
+      challenge,
+    );
     expect(await tokenFile.read()).toBe("refresh-2");
     expect(printed.join("\n")).not.toMatch(/access-|refresh-\d|client-secret/);
   });
@@ -262,8 +307,7 @@ describe("HTTP service", () => {
   beforeEach(async () => {
     await writeFile(tokenFilePath, "refresh-0");
     const context = createAppContext({
-      accessToken: new OAuthTokenProvider(endpoint.client, tokenFile)
-        .getAccessToken,
+      accessToken: new OAuthTokenProvider(endpoint.client, tokenFile),
       endpointUrl: ynab.url,
       dataDirectory: directory,
       readOnly: true,
@@ -326,6 +370,38 @@ describe("HTTP service", () => {
     expect(await rawStatus({ host, origin: "https://evil.example" })).toBe(403);
     expect(await rawStatus({ host }, "/other")).toBe(404);
     expect(await rawStatus({ host }, "/mcp", "GET")).toBe(405);
+  });
+
+  it("recovers within one call when YNAB stops honouring the token", async () => {
+    const client = await connect();
+    const sync = { name: "sync_budget_data", arguments: {} };
+    expect((await client.callTool(sync)).isError).toBeFalsy();
+    ynab.injectFault({ status: 401, times: 1 });
+    expect((await client.callTool(sync)).isError).toBeFalsy();
+    expect(endpoint.requests).toHaveLength(2);
+    await client.close();
+  });
+
+  it("does not spend the rate limit on calls that never reached YNAB", async () => {
+    await rm(tokenFilePath);
+    const client = await connect();
+    const read = { name: "list_budgets", arguments: {} };
+    for (let i = 0; i < 200; i++) {
+      expect(JSON.stringify(await client.callTool(read))).toMatch(
+        /not signed in to YNAB yet/,
+      );
+    }
+    await writeFile(tokenFilePath, "refresh-0");
+    expect((await client.callTool(read)).isError).toBeFalsy();
+    await client.close();
+  });
+
+  it("refuses an oversized or malformed body and caps connections", async () => {
+    const post = (body: string) =>
+      fetch(url, { method: "POST", body }).then((res) => res.status);
+    expect(await post(JSON.stringify("x".repeat(2 * 1024 * 1024)))).toBe(413);
+    expect(await post("{")).toBe(400);
+    expect(http.maxConnections).toBe(100);
   });
 
   it("listens on loopback only", () => {

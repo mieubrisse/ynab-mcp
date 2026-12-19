@@ -11,6 +11,10 @@ const LOOPBACK_ADDRESS = "127.0.0.1";
 
 const MCP_PATH = "/mcp";
 
+// One caller must not be able to take the shared process down for the rest.
+const MAX_CONNECTIONS = 100;
+const MAX_BODY_BYTES = 1024 * 1024;
+
 /**
  * Serves MCP over HTTP on loopback. Stateless: every request gets its own
  * McpServer, so no caller holds a session a restart could break. What the
@@ -28,6 +32,7 @@ export async function serveHttp(
       else res.destroy();
     });
   });
+  httpServer.maxConnections = MAX_CONNECTIONS;
   await new Promise<void>((resolve, rejectListen) => {
     httpServer.once("error", rejectListen);
     httpServer.listen(port, LOOPBACK_ADDRESS, () => {
@@ -68,6 +73,20 @@ async function handleRequest(
     return;
   }
 
+  const body = await readBody(req);
+  if (body === undefined) {
+    res.setHeader("Connection", "close");
+    reject(res, 413, `Request body over ${MAX_BODY_BYTES} bytes`);
+    return;
+  }
+  let message: unknown;
+  try {
+    message = JSON.parse(body);
+  } catch {
+    reject(res, 400, "Request body is not JSON");
+    return;
+  }
+
   const server = createMcpServer();
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -77,7 +96,29 @@ async function handleRequest(
     void server.close();
   });
   await server.connect(transport);
-  await transport.handleRequest(req, res);
+  await transport.handleRequest(req, res, message);
+}
+
+/** The request body, or undefined once it exceeds the size limit. */
+async function readBody(req: IncomingMessage): Promise<string | undefined> {
+  const chunks: Buffer[] = [];
+  let byteCount = 0;
+  // Not `for await`: leaving that loop early destroys the socket, and the
+  // refusal with it.
+  return new Promise((resolve, rejectRead) => {
+    req.on("data", (chunk: Buffer) => {
+      byteCount += chunk.length;
+      if (byteCount > MAX_BODY_BYTES) {
+        chunks.length = 0;
+        req.pause();
+        resolve(undefined);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.once("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    req.once("error", rejectRead);
+  });
 }
 
 function reject(res: ServerResponse, status: number, message: string): void {

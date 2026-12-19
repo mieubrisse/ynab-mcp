@@ -144,7 +144,7 @@ async function runHttpServer(): Promise<void> {
   );
   const context = createAppContext({
     ...readCommonOptions(),
-    accessToken: tokenProvider.getAccessToken,
+    accessToken: tokenProvider,
     readOnly: true,
   });
   await serveHttp(port, () => createMcpServer(context, SERVER_VERSION));

@@ -190,11 +190,15 @@ const DEFAULT_CATEGORIES_OPTIONS: Required<
   includeHidden: false,
 };
 
-/**
- * A fixed token, or a function that returns a live one, called before every
- * request.
- */
-export type AccessTokenSource = string | (() => Promise<string>);
+/** Supplies a live access token before every request. */
+export interface AccessTokenProvider {
+  getAccessToken(): Promise<string>;
+  /** Called when YNAB rejected this token, so the next call gets another. */
+  discardAccessToken(rejected: string): void;
+}
+
+/** A fixed token, or something that supplies live ones. */
+export type AccessTokenSource = string | AccessTokenProvider;
 
 /**
  * The last check before a request leaves in read-only mode. It looks at the
@@ -276,12 +280,41 @@ class RateLimitTrackingApi extends ynab.API {
       }
     };
 
+    const tokenProvider =
+      typeof accessToken === "string" ? undefined : accessToken;
+    const fixedToken =
+      typeof accessToken === "string" ? accessToken : undefined;
+
+    // A token can die before its expiry: access revoked, then granted again.
+    // YNAB did nothing with a request it answered 401, so repeating is safe.
+    const fetchWithFreshToken = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      rateLimiter.trackCall();
+      const response = await fetchWithAbortableTimeout(input, init);
+      if (response.status !== 401 || !tokenProvider) return response;
+
+      const headers = new Headers(init?.headers);
+      tokenProvider.discardAccessToken(
+        (headers.get("Authorization") ?? "").replace(/^Bearer /, ""),
+      );
+      headers.set(
+        "Authorization",
+        `Bearer ${await tokenProvider.getAccessToken()}`,
+      );
+      rateLimiter.trackCall();
+      return fetchWithAbortableTimeout(input, { ...init, headers });
+    };
+
     this._configuration = new ynab.Configuration({
-      accessToken,
+      accessToken: tokenProvider
+        ? () => tokenProvider.getAccessToken()
+        : fixedToken,
       basePath: endpointUrl ?? ynab.BASE_PATH,
       fetchApi: async (input: string | URL | Request, init?: RequestInit) => {
         if (readOnly) assertReadRequest(input, init);
-        const response = await fetchWithAbortableTimeout(input, init);
+        const response = await fetchWithFreshToken(input, init);
         const header = response.headers.get("X-Rate-Limit");
         if (header) {
           const used = Number(header.split("/")[0]);
@@ -347,7 +380,7 @@ export class YnabClient {
     });
     this.readOnly = options?.readOnly ?? false;
     const rateLimiter = new RateLimiter();
-    this.api = this.withRateLimitAndResilience(
+    this.api = this.withResilience(
       new RateLimitTrackingApi(
         accessToken,
         endpointUrl,
@@ -355,19 +388,15 @@ export class YnabClient {
         this.timeoutMs,
         this.readOnly,
       ),
-      rateLimiter,
     );
   }
 
   /**
    * Wraps the ynab API so that every SDK method call on known sub-APIs
-   * automatically passes through the rate limiter, applies a timeout,
+   * automatically applies a timeout,
    * and retries transient failures for read-only (get/list) methods.
    */
-  private withRateLimitAndResilience(
-    api: ynab.API,
-    rateLimiter: RateLimiter,
-  ): ynab.API {
+  private withResilience(api: ynab.API): ynab.API {
     const { timeoutMs, maxRetries } = this;
     return new Proxy(api, {
       get(target, prop, receiver) {
@@ -389,7 +418,6 @@ export class YnabClient {
 
             return (...args: unknown[]) => {
               const invoke = (): unknown => {
-                rateLimiter.trackCall();
                 const result = (method as (...a: unknown[]) => unknown).apply(
                   subTarget,
                   args,
