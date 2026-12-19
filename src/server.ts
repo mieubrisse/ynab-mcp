@@ -7,11 +7,11 @@ import { registerResources } from "./resources/index.js";
 import { registerTools } from "./tools/index.js";
 import { UndoEngine } from "./undo/engine.js";
 import { UndoStore } from "./undo/store.js";
-import { type AccessTokenSource, YnabClient } from "./ynab/client.js";
+import { YnabClient } from "./ynab/client.js";
 import { extractErrorMessage } from "./ynab/errors.js";
 
 export interface CreateServerOptions {
-  accessToken: AccessTokenSource;
+  accessToken: string;
   dataDirectory: string;
   endpointUrl?: string;
   version?: string;
@@ -27,12 +27,6 @@ export function createYnabMcpServer(options: CreateServerOptions): {
   server: McpServer;
   context: AppContext;
 } {
-  const context = createAppContext(options);
-  return { server: createMcpServer(context, options.version), context };
-}
-
-/** The state behind the tools. One context can serve many McpServers. */
-export function createAppContext(options: CreateServerOptions): AppContext {
   const ynabClient = new YnabClient(options.accessToken, options.endpointUrl, {
     readOnly: options.readOnly,
     cacheTtlMs: options.cacheTtlMs,
@@ -71,28 +65,13 @@ export function createAppContext(options: CreateServerOptions): AppContext {
     },
   });
 
-  return {
-    ynabClient,
-    undoEngine,
-    payeeProfileAnalyzer: new PayeeProfileAnalyzer(ynabClient),
-  };
-}
-
-export function createMcpServer(
-  context: AppContext,
-  version = "0.0.0",
-): McpServer {
   const server = new McpServer(
     {
       name: "ynab-mcp-server",
-      version,
+      version: options.version ?? "0.0.0",
     },
     {
       instructions:
-        (context.ynabClient.readOnly
-          ? "READ-ONLY: this server cannot change the budget, and its write " +
-            "tools are absent. Ignore what follows about writes and undo. "
-          : "") +
         "Tools for working with the user's YNAB (You Need A Budget) data: " +
         "reading and searching accounts, transactions, categories, targets, and " +
         "scheduled transactions; batch-creating/updating/deleting transactions " +
@@ -116,9 +95,20 @@ export function createMcpServer(
     },
   );
 
+  const payeeProfileAnalyzer = new PayeeProfileAnalyzer(ynabClient);
+
+  const context: AppContext = {
+    ynabClient,
+    undoEngine,
+    payeeProfileAnalyzer,
+  };
+
   registerTools(server, context);
   registerResources(server);
   registerPrompts(server);
 
-  return server;
+  return {
+    server,
+    context,
+  };
 }

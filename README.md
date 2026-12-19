@@ -19,11 +19,6 @@ An MCP server for YNAB with batch operations, deterministic analysis tools, and 
 > - **Split parts are checked locally** before a request is spent, and the
 >   error names both totals.
 >
-> - **A shared read-only server.** `serve-http` runs one long-lived server on
->   loopback, signed in to YNAB with OAuth's `read-only` scope, for agents that
->   may read a budget but must not hold a credential that can change it. See
->   [Shared read-only server](#shared-read-only-server).
->
 > The token variable is `YNAB_ACCESS_TOKEN` here, not `YNAB_API_TOKEN`.
 
 
@@ -96,52 +91,6 @@ All configuration is done through environment variables.
 | `YNAB_CACHE_TTL`            | Cache TTL in seconds for live data                                 | `3600`        |
 | `YNAB_PAST_MONTH_CACHE_TTL` | Cache TTL in seconds for completed past months                     | `86400`       |
 | `YNAB_UNDO_HISTORY_LIMIT`   | Undo entries kept per budget (oldest are dropped beyond this)      | `2000`        |
-
-## Shared read-only server
-
-`serve-http` serves MCP over HTTP at `http://localhost:<port>/mcp`, for a
-machine where agents may read a budget but must not be able to read the
-credential. Run it as a separate system user that owns the files below.
-
-Three things keep it from writing, and each holds without the others:
-
-1. **YNAB refuses.** The token carries OAuth's `read-only` scope. `login` proves
-   it before storing anything: it refreshes once, attempts a write against a
-   plan that does not exist, and keeps the sign-in only if YNAB answers
-   `403.3 unauthorized_scope`.
-2. **The write tools are absent**, as with `YNAB_READ_ONLY=true`. This command
-   has no switch to turn them on.
-3. **Only `GET` leaves.** In read-only mode any other request to the YNAB API is
-   refused before it is sent. The one `POST` is the token refresh, which goes to
-   `app.ynab.com/oauth/token`.
-
-It listens on `127.0.0.1` only, and turns away requests that carry an `Origin`
-or a foreign `Host`, so a web page open on the same machine cannot call it.
-
-| Variable                         | Description                                                   | Used by             |
-| -------------------------------- | ------------------------------------------------------------- | ------------------- |
-| `YNAB_OAUTH_CLIENT_ID_FILE`      | File holding the OAuth application's client ID                | both                |
-| `YNAB_OAUTH_CLIENT_SECRET_FILE`  | File holding its client secret                                | both                |
-| `YNAB_OAUTH_REFRESH_TOKEN_FILE`  | Where the sign-in is stored (written by `login`, then rotated) | both                |
-| `YNAB_OAUTH_REDIRECT_URI`        | A redirect URI registered for the application                 | `login`             |
-| `YNAB_MCP_HTTP_PORT`             | Port to serve on                                              | `serve-http`        |
-
-The `YNAB_MCP_DATA_DIR`, cache and `YNAB_API_URL` variables work as above;
-`YNAB_OAUTH_URL` overrides the sign-in host for testing.
-
-`login` needs no listener at the redirect URI: it prints a link, you approve in
-a browser, and you paste back the address the browser ends on.
-
-`npm run bundle` builds `build/ynab-mcp.mjs`, the server and all its
-dependencies in one file. With Deno, the network can be limited to the two YNAB
-hosts and the listening port:
-
-```bash
-deno run --no-prompt --cached-only \
-  --allow-net=api.ynab.com,app.ynab.com,127.0.0.1:8001 \
-  --allow-env --allow-read=<secrets>,<state> --allow-write=<state> \
-  ynab-mcp.mjs serve-http
-```
 
 ## Tools
 

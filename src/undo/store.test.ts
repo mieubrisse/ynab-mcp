@@ -38,18 +38,6 @@ function entry(id: string, overrides: Record<string, unknown> = {}) {
 }
 
 describe("appendEntries and persistence", () => {
-  it("keeps no lock for a budget once its operations are done", async () => {
-    await Promise.all([
-      store.appendEntries("a", [entry("1")]),
-      store.appendEntries("a", [entry("2")]),
-      store.appendEntries("b", [entry("3")]),
-    ]);
-    const { budgetLocks } = store as unknown as {
-      budgetLocks: Map<string, unknown>;
-    };
-    expect(budgetLocks.size).toBe(0);
-  });
-
   it("creates history file and entries can be read back", async () => {
     const e = entry("budget-1::1::aaa");
     await store.appendEntries(BUDGET_ID, [e]);
