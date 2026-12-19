@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serveHttp } from "../http.js";
 import { extractAuthorizationCode, login } from "../login.js";
 import { createAppContext, createMcpServer } from "../server.js";
+import { CacheManager, MAX_CACHED_BUDGETS } from "../ynab/cache.js";
 import { YnabClient } from "../ynab/client.js";
 import {
   type OAuthClientConfig,
@@ -402,6 +403,17 @@ describe("HTTP service", () => {
     expect(await post(JSON.stringify("x".repeat(2 * 1024 * 1024)))).toBe(413);
     expect(await post("{")).toBe(400);
     expect(http.maxConnections).toBe(100);
+  });
+
+  it("keeps no unbounded state for budget ids that do not exist", async () => {
+    const client = new YnabClient("fake-token", ynab.url, { readOnly: true });
+    await expect(client.getAccounts("x".repeat(101))).rejects.toThrow(
+      /36-character UUID/,
+    );
+    const cache = new CacheManager();
+    const first = cache.getBudgetCache("0");
+    for (let i = 1; i <= MAX_CACHED_BUDGETS; i++) cache.getBudgetCache(`${i}`);
+    expect(cache.getBudgetCache("0")).not.toBe(first);
   });
 
   it("listens on loopback only", () => {

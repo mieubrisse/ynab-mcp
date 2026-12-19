@@ -46,6 +46,9 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  */
 const TIMEOUT_BACKSTOP_GRACE_MS = 5_000;
 
+/** Budget ids are 36-character UUIDs; this leaves room without allowing abuse. */
+const MAX_BUDGET_ID_LENGTH = 100;
+
 /** Maximum number of retries for transient failures on read operations. */
 const DEFAULT_MAX_RETRIES = 2;
 
@@ -474,6 +477,11 @@ export class YnabClient {
 
   async resolveRealBudgetId(budgetId?: string): Promise<string> {
     if (budgetId !== undefined && budgetId !== "last-used") {
+      if (budgetId.length > MAX_BUDGET_ID_LENGTH) {
+        throw new Error(
+          `That budget_id is ${budgetId.length} characters long; a YNAB budget id is a 36-character UUID.`,
+        );
+      }
       return budgetId;
     }
 

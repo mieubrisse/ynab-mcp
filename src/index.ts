@@ -113,6 +113,14 @@ async function runLogin(): Promise<void> {
     input: process.stdin,
     output: process.stdout,
   });
+  // Without this, Ctrl-C or Ctrl-D at the prompt leaves the question forever
+  // unanswered and the process exits 0, as if the sign-in had worked.
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    terminal.once("close", () =>
+      reject(new Error("Sign-in cancelled; nothing was stored.")),
+    );
+  });
+  cancelled.catch(() => {});
   try {
     await login({
       client: await readOAuthClient(),
@@ -122,7 +130,7 @@ async function runLogin(): Promise<void> {
         requireEnv("YNAB_OAUTH_REFRESH_TOKEN_FILE"),
       ),
       print: (line) => process.stdout.write(`${line}\n`),
-      readRedirectedUrl: () => terminal.question(""),
+      readRedirectedUrl: () => Promise.race([terminal.question(""), cancelled]),
     });
   } finally {
     terminal.close();
