@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { CACHE_TTL_MS } from "../ynab/cache.js";
 import { getDominantCategory, PayeeProfileAnalyzer } from "./payee-profiles.js";
 
 function createMockClient() {
@@ -53,18 +52,6 @@ describe("PayeeProfileAnalyzer", () => {
     const p2 = profiles.get("p2");
     expect(p2?.total_count).toBe(1);
     expect(p2?.most_recent_category_id).toBe("dining");
-  });
-
-  it("rebuilds profiles once they are as old as the cache allows", async () => {
-    const client = createMockClient();
-    // biome-ignore lint/suspicious/noExplicitAny: test mock
-    const analyzer = new PayeeProfileAnalyzer(client as any);
-    await analyzer.getProfiles("budget-1");
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now + CACHE_TTL_MS);
-    await analyzer.getProfiles("budget-1");
-    clock.mockRestore();
-    expect(client.getTransactionsInRange).toHaveBeenCalledTimes(2);
   });
 
   it("caches profiles per budget", async () => {

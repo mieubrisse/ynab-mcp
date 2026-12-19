@@ -25,9 +25,7 @@
     "test:watch": "vitest",
     "ci": "npm run typecheck && npm run lint && npm run test",
     "prepare": "lefthook install",
-    "prepublishOnly": "npm run build",
-    "bundle": "node scripts/bundle.mjs",
-    "prebundle": "node scripts/generate-inlined-sources.mjs"
+    "prepublishOnly": "npm run build"
   },
   "repository": {
     "type": "git",
@@ -45,7 +43,6 @@
   "devDependencies": {
     "@biomejs/biome": "2.4.9",
     "@types/node": "25.5.0",
-    "esbuild": "0.27.4",
     "lefthook": "2.1.4",
     "tsx": "4.21.0",
     "typescript": "6.0.2",

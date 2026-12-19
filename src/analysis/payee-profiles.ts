@@ -1,5 +1,4 @@
 import { dateMonthsAgo } from "../shared/dates.js";
-import { CACHE_TTL_MS } from "../ynab/cache.js";
 import type { YnabClient } from "../ynab/client.js";
 
 export interface PayeeProfile {
@@ -16,7 +15,6 @@ export const DEFAULT_HISTORY_MONTHS = 6;
 const RECENCY_HALF_LIFE_DAYS = 60;
 
 interface CacheEntry {
-  builtAt: number;
   profiles: Map<string, PayeeProfile>;
   sinceDate: string;
 }
@@ -33,11 +31,7 @@ export class PayeeProfileAnalyzer {
     const requestedSinceDate = getHistorySinceDate(historyMonths);
     const existing = this.cache.get(budgetId);
 
-    // Profiles age out like the transactions they are built from, so a server
-    // that runs for weeks does not keep answering from its first day.
-    const isFresh =
-      existing !== undefined && Date.now() - existing.builtAt < CACHE_TTL_MS;
-    if (isFresh && existing.sinceDate <= requestedSinceDate) {
+    if (existing && existing.sinceDate <= requestedSinceDate) {
       return existing.profiles;
     }
 
@@ -48,7 +42,7 @@ export class PayeeProfileAnalyzer {
         : requestedSinceDate;
 
     const profiles = await this.buildProfiles(budgetId, sinceDate);
-    this.cache.set(budgetId, { profiles, sinceDate, builtAt: Date.now() });
+    this.cache.set(budgetId, { profiles, sinceDate });
     return profiles;
   }
 

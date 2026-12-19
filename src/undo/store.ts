@@ -402,8 +402,10 @@ export class UndoStore {
       releaseLock = resolve;
     });
 
-    const queued = previous.then(() => current);
-    this.budgetLocks.set(budgetId, queued);
+    this.budgetLocks.set(
+      budgetId,
+      previous.then(() => current),
+    );
 
     await previous;
 
@@ -411,7 +413,7 @@ export class UndoStore {
       return await callback();
     } finally {
       releaseLock?.();
-      if (this.budgetLocks.get(budgetId) === queued) {
+      if (this.budgetLocks.get(budgetId) === current) {
         this.budgetLocks.delete(budgetId);
       }
     }
