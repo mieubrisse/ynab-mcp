@@ -892,6 +892,14 @@ export class YnabClient {
     ]);
     this.cache.invalidateMonthCaches(resolvedBudgetId);
     this.cache.optimisticUpdateTransactions(resolvedBudgetId, updated);
+
+    // YNAB can apply an update without returning the record. The cached copy
+    // may then be wrong, and later split checks, undo snapshots and searches
+    // would trust it, so the next read refreshes instead.
+    const returnedIds = new Set(updated.map((transaction) => transaction.id));
+    if (transactions.some((t) => !returnedIds.has(t.transaction_id))) {
+      this.cache.markCollectionsStale(resolvedBudgetId, ["transactions"]);
+    }
     return updated;
   }
 

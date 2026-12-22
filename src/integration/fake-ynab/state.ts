@@ -259,6 +259,12 @@ export class FakeYnabState {
 
   readonly changeLog: ChangeLogEntry[] = [];
 
+  /**
+   * Transactions whose updates are applied but left out of the PATCH response.
+   * The live API has done this for a matched transaction.
+   */
+  readonly idsOmittedFromUpdateResponse = new Set<string>();
+
   /** Record a mutation — increments serverKnowledge and appends to changeLog. */
   recordChange(planId: string, collection: string, entityId: string): void {
     this.serverKnowledge++;
