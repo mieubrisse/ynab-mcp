@@ -239,11 +239,7 @@ const PROVENANCE_OUTPUT_NOTE =
   "of the transfer. Subtransactions carry the same object, with the two " +
   "transfer fields.";
 
-/**
- * For an update YNAB accepted without returning the record. The cached copy
- * still shows the state from before the write, which is why the message asks
- * for a sync before the re-read.
- */
+/** For an update YNAB accepted without returning the record. */
 const UNKNOWN_OUTCOME_MESSAGE =
   "YNAB accepted the request but returned no record for this transaction, so " +
   "whether the change was applied is unknown. Do not retry and do not assume " +
@@ -268,7 +264,8 @@ function matchedPairRefusalMessage(
       "half of the pair that YNAB's register does not show. YNAB may apply or " +
       "drop a write to it without saying which, so nothing was sent. Make the " +
       `change on ${partnerId} instead. The two records are one movement: do ` +
-      "not delete either of them."
+      "not delete either of them. If the partner turns out to be gone, call " +
+      "`sync_budget_data` and try again."
     );
   }
   return (

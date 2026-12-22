@@ -172,6 +172,19 @@ describe("updating a matched transaction", () => {
     expect(stored("tx-twin-b")?.memo).toBeNull();
   });
 
+  it("finds the partner among more transactions than one search returns", async () => {
+    const transactions = harness.state.transactions.get("budget-1");
+    const plain = stored("tx-plain");
+    if (!transactions || !plain) throw new Error("seed is missing tx-plain");
+    for (let i = 0; i < 60; i++) {
+      transactions.set(`tx-filler-${i}`, { ...plain, id: `tx-filler-${i}` });
+    }
+
+    const result = await update({ transaction_id: "tx-hidden", memo: "Lunch" });
+
+    expect(result.results[0].status).toBe("refused");
+  });
+
   it("applies the rest of the batch around a refused half", async () => {
     const result = await update(
       { transaction_id: "tx-hidden", memo: "Lunch" },
@@ -215,5 +228,42 @@ describe("an update YNAB returns no record for", () => {
     expect(reread.result_sets[0].transactions.map((t) => t.id)).toEqual([
       "tx-plain",
     ]);
+  });
+
+  it("is not followed by writes or undos based on the state before it", async () => {
+    harness.state.idsOmittedFromUpdateResponse.add("tx-plain");
+    await harness.callTool("search_transactions", {
+      budget_id: "budget-1",
+      queries: [{ since_date: dateStr(2, 1) }],
+    });
+    await update({
+      transaction_id: "tx-plain",
+      memo: "Dinner",
+      subtransactions: [
+        { amount: -10, category_id: "cat-dining" },
+        { amount: -10, category_id: "cat-groceries" },
+      ],
+    });
+    harness.state.idsOmittedFromUpdateResponse.clear();
+
+    // The split had been applied, so this must meet the split refusal.
+    const recategorized = await update({
+      transaction_id: "tx-plain",
+      category_id: "cat-groceries",
+    });
+    expect(recategorized.results[0].status).toBe("refused");
+
+    // Undoing a later change must not take the unreported one with it.
+    const flagged = await update({
+      transaction_id: "tx-plain",
+      flag_color: "red",
+    });
+    await harness.callTool("undo_operations", {
+      undo_history_ids: flagged.undo_history_ids,
+    });
+    expect(stored("tx-plain")).toMatchObject({
+      memo: "Dinner",
+      flag_color: null,
+    });
   });
 });
