@@ -6,6 +6,7 @@ import {
   isAmbiguousWriteOutcome,
 } from "../ynab/errors.js";
 import { asMilliunits, milliunitsToCurrency } from "../ynab/format.js";
+import type { UpdateTransactionInput } from "../ynab/types.js";
 import type { UndoStore } from "./store.js";
 import type {
   PendingOperation,
@@ -33,8 +34,25 @@ interface UndoResult {
     conflicts: number;
     skipped: number;
     errors: number;
+    unknown: number;
   };
 }
+
+type AppliedUndo = Pick<UndoExecutionResult, "message"> & {
+  status: "undone" | "unknown";
+};
+
+function undone(message: string): AppliedUndo {
+  return { status: "undone", message };
+}
+
+const UNKNOWN_UNDO_MESSAGE =
+  "YNAB accepted the undo but returned no record for this transaction, so " +
+  "whether it was applied is unknown. Do not report the change as undone: " +
+  "call `sync_budget_data`, then re-read the transaction with " +
+  "`search_transactions`. If it still shows the change, run this undo entry " +
+  "again; it is still active. If it shows the earlier values, the undo was " +
+  "applied.";
 
 export class UndoEngine {
   constructor(
@@ -205,6 +223,7 @@ export class UndoEngine {
         .length,
       skipped: results.filter((result) => result.status === "skipped").length,
       errors: results.filter((result) => result.status === "error").length,
+      unknown: results.filter((result) => result.status === "unknown").length,
     };
 
     return {
@@ -294,28 +313,31 @@ export class UndoEngine {
         `Undoing ${entry.operation} entry ${entry.id}`,
       );
       try {
-        const message = await this.applyUndo(entry, resolvedEntityId);
-        await this.clearPendingSafe(entry.budget_id, pendingId);
-        return {
-          entry_id: entry.id,
-          status: "undone",
-          message,
-        };
+        const applied = await this.applyUndo(entry, resolvedEntityId);
+        if (applied.status === "unknown") {
+          await this.annotatePendingSafe(
+            entry.budget_id,
+            pendingId,
+            `YNAB returned no record when entry ${entry.id} was undone. The ` +
+              "undo may have been applied even though the entry is still " +
+              "marked active — verify the budget's current state before " +
+              "retrying.",
+          );
+        } else {
+          await this.clearPendingSafe(entry.budget_id, pendingId);
+        }
+        return { entry_id: entry.id, ...applied };
       } catch (error) {
         if (isAmbiguousWriteOutcome(error)) {
-          try {
-            await this.store.annotatePending(
-              entry.budget_id,
-              pendingId,
-              `Undoing entry ${entry.id} failed with an unknown outcome ` +
-                "(timeout or dropped connection). The undo write may have " +
-                "been applied even though the entry is still marked active " +
-                "— verify the budget's current state before retrying, as a " +
-                "retry may duplicate the restored change.",
-            );
-          } catch {
-            // Best-effort; the leftover marker is the signal.
-          }
+          await this.annotatePendingSafe(
+            entry.budget_id,
+            pendingId,
+            `Undoing entry ${entry.id} failed with an unknown outcome ` +
+              "(timeout or dropped connection). The undo write may have " +
+              "been applied even though the entry is still marked active " +
+              "— verify the budget's current state before retrying, as a " +
+              "retry may duplicate the restored change.",
+          );
         } else {
           await this.clearPendingSafe(entry.budget_id, pendingId);
         }
@@ -339,6 +361,18 @@ export class UndoEngine {
     } catch {
       // Best-effort: a stale marker over-warns and expires later; it must
       // not turn a completed undo into a reported failure.
+    }
+  }
+
+  private async annotatePendingSafe(
+    budgetId: string,
+    pendingId: string,
+    note: string,
+  ): Promise<void> {
+    try {
+      await this.store.annotatePending(budgetId, pendingId, note);
+    } catch {
+      // Best-effort; the leftover marker is the signal.
     }
   }
 
@@ -402,26 +436,28 @@ export class UndoEngine {
   private async applyUndo(
     entry: UndoEntry,
     resolvedEntityId: string,
-  ): Promise<string> {
+  ): Promise<AppliedUndo> {
     if (entry.undo_action.entity_type === "transaction") {
       return this.applyTransactionUndo(entry, resolvedEntityId);
     }
 
     if (entry.undo_action.entity_type === "scheduled_transaction") {
-      return this.applyScheduledTransactionUndo(entry, resolvedEntityId);
+      return undone(
+        await this.applyScheduledTransactionUndo(entry, resolvedEntityId),
+      );
     }
 
     if (entry.undo_action.entity_type === "category_target") {
-      return this.applyCategoryTargetUndo(entry);
+      return undone(await this.applyCategoryTargetUndo(entry));
     }
 
-    return this.applyCategoryBudgetUndo(entry);
+    return undone(await this.applyCategoryBudgetUndo(entry));
   }
 
   private async applyTransactionUndo(
     entry: UndoEntry,
     resolvedEntityId: string,
-  ): Promise<string> {
+  ): Promise<AppliedUndo> {
     const restore = entry.undo_action.restore_state;
 
     if (entry.undo_action.type === "delete") {
@@ -429,9 +465,11 @@ export class UndoEngine {
         entry.budget_id,
         resolvedEntityId,
       );
-      return deleted
-        ? "Deleted transaction as undo action."
-        : "Transaction was already deleted.";
+      return undone(
+        deleted
+          ? "Deleted transaction as undo action."
+          : "Transaction was already deleted.",
+      );
     }
 
     if (entry.undo_action.type === "update") {
@@ -467,7 +505,8 @@ export class UndoEngine {
         // Only the fields a split can have edited in place. category_id and
         // subtransactions are deliberately omitted: they are unchanged, and
         // sending them is what would drag this onto the destructive path.
-        await this.client.updateTransactions(entry.budget_id, [
+        return this.restoreTransaction(
+          entry.budget_id,
           {
             transaction_id: resolvedEntityId,
             account_id: asOptionalString(restore.account_id),
@@ -486,13 +525,13 @@ export class UndoEngine {
             approved: asOptionalBoolean(restore.approved),
             flag_color: asOptionalNullableString(restore.flag_color),
           },
-        ]);
-
-        return "Restored transaction fields; the split was left intact.";
+          "Restored transaction fields; the split was left intact.",
+        );
       }
 
       const restoreSubs = asOptionalSubtransactions(restore.subtransactions);
-      await this.client.updateTransactions(entry.budget_id, [
+      return this.restoreTransaction(
+        entry.budget_id,
         {
           transaction_id: resolvedEntityId,
           account_id: asOptionalString(restore.account_id),
@@ -515,9 +554,8 @@ export class UndoEngine {
           flag_color: asOptionalNullableString(restore.flag_color),
           subtransactions: restoreSubs,
         },
-      ]);
-
-      return "Updated transaction to restore prior state.";
+        "Updated transaction to restore prior state.",
+      );
     }
 
     const subtransactions = asOptionalSubtransactions(restore.subtransactions);
@@ -557,14 +595,33 @@ export class UndoEngine {
     // as "restored" invites the caller to tell the user the delete was
     // reversed, when what exists is a lookalike that reconciliation will no
     // longer match. The new id is named so the caller can actually follow it.
-    return (
+    return undone(
       "Could not restore the deleted transaction — YNAB has no undelete. " +
-      `Created a REPLACEMENT transaction instead, with a new id${
-        recreated ? ` (${recreated.id})` : ""
-      }. Its link to the imported bank record is permanently lost, so bank ` +
-      "reconciliation will no longer match it. Tell the user this was " +
-      "replaced rather than reversed."
+        `Created a REPLACEMENT transaction instead, with a new id${
+          recreated ? ` (${recreated.id})` : ""
+        }. Its link to the imported bank record is permanently lost, so bank ` +
+        "reconciliation will no longer match it. Tell the user this was " +
+        "replaced rather than reversed.",
     );
+  }
+
+  /**
+   * YNAB can accept an update and return no record for the transaction, both
+   * when it applied the write and when it dropped it. Only a returned record
+   * confirms the undo.
+   */
+  private async restoreTransaction(
+    budgetId: string,
+    update: UpdateTransactionInput,
+    confirmedMessage: string,
+  ): Promise<AppliedUndo> {
+    const updated = await this.client.updateTransactions(budgetId, [update]);
+    const isConfirmed = updated.some(
+      (transaction) => transaction.id === update.transaction_id,
+    );
+    return isConfirmed
+      ? undone(confirmedMessage)
+      : { status: "unknown", message: UNKNOWN_UNDO_MESSAGE };
   }
 
   private async applyScheduledTransactionUndo(

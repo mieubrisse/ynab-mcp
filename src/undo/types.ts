@@ -60,7 +60,7 @@ export interface UndoConflict {
 
 export interface UndoExecutionResult {
   entry_id: string;
-  status: "undone" | "conflict" | "skipped" | "error";
+  status: "undone" | "conflict" | "skipped" | "error" | "unknown";
   message: string;
   conflict?: UndoConflict;
 }

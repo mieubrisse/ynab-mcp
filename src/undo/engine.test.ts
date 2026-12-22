@@ -21,6 +21,7 @@ function createMockStore() {
     updateIdMappings: vi.fn().mockResolvedValue(undefined),
     markPending: vi.fn().mockResolvedValue("pending-id"),
     clearPending: vi.fn().mockResolvedValue(undefined),
+    annotatePending: vi.fn().mockResolvedValue(undefined),
     getPendingOperations: vi.fn().mockResolvedValue([]),
   };
 }
@@ -33,7 +34,14 @@ function createMockClient() {
     snapshotTransaction: vi.fn((tx: Record<string, unknown>) => tx),
     snapshotScheduledTransaction: vi.fn((tx: Record<string, unknown>) => tx),
     deleteTransaction: vi.fn().mockResolvedValue(null),
-    updateTransactions: vi.fn().mockResolvedValue([]),
+    updateTransactions: vi
+      .fn()
+      .mockImplementation(
+        (_budgetId: string, updates: Array<{ transaction_id: string }>) =>
+          Promise.resolve(
+            updates.map((update) => ({ id: update.transaction_id })),
+          ),
+      ),
     createTransactions: vi.fn().mockResolvedValue([{ id: "new-tx-1" }]),
     replaceTransaction: vi
       .fn()
@@ -389,6 +397,37 @@ describe("undoOperations — transaction undo application", () => {
         approved: true,
         flag_color: null,
       }),
+    ]);
+  });
+
+  it("reports unknown and stays runnable when YNAB drops the update", async () => {
+    const changed = { id: "tx-1", amount: 5000 };
+    const entry = createMockUndoEntry({
+      undo_action: {
+        type: "update",
+        entity_type: "transaction",
+        entity_id: "tx-1",
+        expected_state: changed,
+        restore_state: { id: "tx-1", amount: 3000 },
+      },
+    });
+    mockStore.getEntriesByIds.mockResolvedValue([entry]);
+    mockClient.getTransactionById.mockResolvedValue(changed);
+    mockClient.updateTransactions.mockResolvedValueOnce([]);
+
+    const dropped = await engine.undoOperations([entry.id], false);
+
+    expect(dropped.results[0].status).toBe("unknown");
+    expect(dropped.summary).toMatchObject({ undone: 0, errors: 0, unknown: 1 });
+    expect(mockStore.markEntriesUndone).not.toHaveBeenCalled();
+    expect(mockStore.annotatePending).toHaveBeenCalled();
+    expect(mockStore.clearPending).not.toHaveBeenCalled();
+
+    const retried = await engine.undoOperations([entry.id], false);
+
+    expect(retried.results[0].status).toBe("undone");
+    expect(mockStore.markEntriesUndone).toHaveBeenCalledWith("budget-1", [
+      entry.id,
     ]);
   });
 
@@ -1405,6 +1444,7 @@ describe("undoOperations — summary and markEntriesUndone", () => {
       conflicts: 1,
       skipped: 1,
       errors: 0,
+      unknown: 0,
     });
   });
 

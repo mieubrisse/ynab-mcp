@@ -23,7 +23,14 @@ function createMockClient() {
     ),
     snapshotScheduledTransaction: vi.fn(),
     deleteTransaction: vi.fn().mockResolvedValue({ id: "deleted-tx" }),
-    updateTransactions: vi.fn().mockResolvedValue([]),
+    updateTransactions: vi
+      .fn()
+      .mockImplementation(
+        (_budgetId: string, updates: Array<{ transaction_id: string }>) =>
+          Promise.resolve(
+            updates.map((update) => ({ id: update.transaction_id })),
+          ),
+      ),
     createTransactions: vi.fn().mockResolvedValue([]),
     deleteScheduledTransaction: vi.fn().mockResolvedValue(null),
     updateScheduledTransaction: vi.fn().mockResolvedValue({}),
