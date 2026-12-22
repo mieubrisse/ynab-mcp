@@ -2,7 +2,7 @@
 
 An MCP server for YNAB with batch operations, deterministic analysis tools, and robust undo support.
 
-> **This is a fork.** It diverges from upstream `Maronato/ynab-mcp` in three
+> **This is a fork.** It diverges from upstream `Maronato/ynab-mcp` in four
 > ways that matter, all driven by running against a real budget:
 >
 > - **No filesystem access.** Undo history is held in memory and the
@@ -16,6 +16,9 @@ An MCP server for YNAB with batch operations, deterministic analysis tools, and 
 >   cannot be undone, changes the transaction id, and severs the link to the
 >   imported bank record. That is a deletion, and it should not happen inside
 >   a routine batch update.
+> - **Writes to the hidden half of a matched pair are refused**, naming the
+>   half to update instead, and an update YNAB returns no record for is
+>   reported as `unknown` rather than as an error.
 > - **Split parts are checked locally** before a request is spent, and the
 >   error names both totals.
 >
@@ -113,7 +116,7 @@ All configuration is done through environment variables.
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `search_transactions` | Search with filters (dates, amounts, accounts, categories, payees, flags, cleared status) — supports multiple queries in one call |
 | `create_transactions` | Batch create transactions with optional splits (one bulk API call)                                                                 |
-| `update_transactions` | Batch update existing transactions (one bulk API call; split changes are replaced via delete+recreate)                             |
+| `update_transactions` | Batch update existing transactions (one bulk API call); refuses split changes and writes to the hidden half of a matched pair        |
 | `delete_transactions` | Batch delete transactions (one API call per transaction)                                                                           |
 
 ### Categories

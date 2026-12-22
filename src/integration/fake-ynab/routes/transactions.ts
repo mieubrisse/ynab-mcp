@@ -370,8 +370,10 @@ export function updateTransactions(
 
     state.recordChange(planId, "transactions", existing.id);
     state.recordChange(planId, "months", `${existing.date.slice(0, 7)}-01`);
-    updated.push(existing);
-    transactionIds.push(existing.id);
+    if (!state.idsOmittedFromUpdateResponse.has(existing.id)) {
+      updated.push(existing);
+      transactionIds.push(existing.id);
+    }
   }
 
   return {

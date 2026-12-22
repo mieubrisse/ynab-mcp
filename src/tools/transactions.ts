@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 import type { AppContext } from "../context.js";
+import { addDaysToDateString } from "../shared/dates.js";
 import { errorToolResult, jsonToolResult } from "../shared/mcp.js";
 import {
   recordUndoAndGetIds,
@@ -16,6 +17,7 @@ import {
   milliunitsToCurrency,
   snapshotTransaction,
 } from "../ynab/format.js";
+import { classifyMatchedWriteTarget } from "../ynab/matched-pair.js";
 import type {
   CreateTransactionInput,
   TransactionSearchQuery,
@@ -237,6 +239,48 @@ const PROVENANCE_OUTPUT_NOTE =
   "of the transfer. Subtransactions carry the same object, with the two " +
   "transfer fields.";
 
+/**
+ * For an update YNAB accepted without returning the record. The cached copy
+ * still shows the state from before the write, which is why the message asks
+ * for a sync before the re-read.
+ */
+const UNKNOWN_OUTCOME_MESSAGE =
+  "YNAB accepted the request but returned no record for this transaction, so " +
+  "whether the change was applied is unknown. Do not retry and do not assume " +
+  "it failed: call `sync_budget_data`, then re-read the transaction with " +
+  "`search_transactions`, before deciding anything. No undo entry was " +
+  "recorded for it.";
+
+/**
+ * How far before a matched transaction's own date to look for its partner.
+ * YNAB matches an import to a transaction dated within 10 days of it; the rest
+ * is margin for a date edited after the match.
+ */
+const MATCHED_PARTNER_LOOKBACK_DAYS = 30;
+
+function matchedPairRefusalMessage(
+  target: "hidden" | "ambiguous",
+  partnerId: string,
+): string {
+  if (target === "hidden") {
+    return (
+      `YNAB has matched this transaction to ${partnerId}, and this is the ` +
+      "half of the pair that YNAB's register does not show. YNAB may apply or " +
+      "drop a write to it without saying which, so nothing was sent. Make the " +
+      `change on ${partnerId} instead. The two records are one movement: do ` +
+      "not delete either of them."
+    );
+  }
+  return (
+    `YNAB has matched this transaction to ${partnerId}, both records are ` +
+    "still present, and nothing in them says which one YNAB's register " +
+    "shows. YNAB may apply or drop a write to the hidden one without saying " +
+    "which, so nothing was sent, and a write to the other one is refused for " +
+    "the same reason. Make this change in the YNAB app. The two records are " +
+    "one movement: do not delete either of them."
+  );
+}
+
 const PROVENANCE_POINTER_NOTE =
   "Returned transactions carry the same `provenance` object documented on " +
   "search_transactions.";
@@ -397,6 +441,13 @@ export function registerTransactionTools(
       title: "Update Transactions",
       description:
         "Update one or more existing transactions in a single call. Each successful update is undoable. " +
+        "Every item gets its own `status`: `updated`; `refused`, meaning " +
+        "nothing was sent for it and `error` says why; `unknown`, meaning YNAB " +
+        "did not say whether the change was applied, so sync and re-read " +
+        "before acting on it; or `error`. " +
+        "A transaction YNAB has matched to another that is still present is " +
+        "refused when it is the half the register hides, and the refusal " +
+        "names the one to update instead. " +
         PROVENANCE_POINTER_NOTE,
       annotations: {
         readOnlyHint: false,
@@ -451,6 +502,30 @@ export function registerTransactionTools(
               }
             }
 
+            // The partner is looked up in the transaction list, not fetched by
+            // id: a partner that YNAB no longer lists has been merged away, and
+            // the remaining record is then an ordinary one. One list request at
+            // most, however many matched records the batch holds.
+            const matchedDates = [...prefetchedTransactions.values()]
+              .filter((transaction) => transaction.matched_transaction_id)
+              .map((transaction) => transaction.date)
+              .sort();
+            const listedTransactions = matchedDates.length
+              ? await context.ynabClient.searchTransactions(resolvedBudgetId, {
+                  since_date: addDaysToDateString(
+                    matchedDates[0],
+                    -MATCHED_PARTNER_LOOKBACK_DAYS,
+                  ),
+                  limit: 0,
+                })
+              : [];
+            const listedById = new Map(
+              listedTransactions.map((transaction) => [
+                transaction.id,
+                transaction,
+              ]),
+            );
+
             const results: Array<Record<string, unknown>> = [];
             const regularUpdates: (typeof transactions)[number][] = [];
             const refusedUpdates: (typeof transactions)[number][] = [];
@@ -461,6 +536,22 @@ export function registerTransactionTools(
                 update.transaction_id,
               );
               if (!existing) continue;
+
+              const partnerId = existing.matched_transaction_id;
+              const partner = partnerId ? listedById.get(partnerId) : undefined;
+              const matchedTarget = classifyMatchedWriteTarget(
+                existing,
+                partner,
+              );
+              if (partner && matchedTarget !== "writable") {
+                results.push({
+                  transaction_id: update.transaction_id,
+                  status: "refused",
+                  matched_transaction_id: partner.id,
+                  error: matchedPairRefusalMessage(matchedTarget, partner.id),
+                });
+                continue;
+              }
 
               const isSplit =
                 (existing.subtransactions?.filter((s) => !s.deleted)?.length ??
@@ -539,10 +630,18 @@ export function registerTransactionTools(
               const before = beforeById.get(update.transaction_id);
 
               if (!after || !before) {
+                // YNAB accepted the request but returned no record under this
+                // id. That is not evidence of failure: it has been observed
+                // both when the write had applied and when it had not. So the
+                // outcome is reported as unknown rather than as an error, and
+                // caches derived from transactions are dropped as if it had
+                // applied. No undo entry is recorded, because there is no
+                // resulting state to record.
+                anyMutated = true;
                 results.push({
                   transaction_id: update.transaction_id,
-                  status: "error",
-                  message: "Transaction update did not return a result.",
+                  status: "unknown",
+                  message: UNKNOWN_OUTCOME_MESSAGE,
                 });
                 continue;
               }
